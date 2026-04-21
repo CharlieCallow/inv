@@ -1,0 +1,264 @@
+// Brokerage Invoicing — Prisma schema
+// Money: Decimal(18, 4) everywhere. Never use Float for currency.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----- Enums -----
+
+enum Role {
+  admin
+  broker
+  viewer
+}
+
+enum AssetClass {
+  equity
+  bond
+  option
+  future
+  fx
+  other
+}
+
+enum TradeSide {
+  buy
+  sell
+}
+
+enum TradeStatus {
+  pending
+  settled
+  cancelled
+}
+
+enum InvoiceStatus {
+  draft
+  issued
+  paid
+  partially_paid
+  overdue
+  void
+}
+
+enum PaymentMethod {
+  wire
+  ach
+  cheque
+  other
+}
+
+enum AuditAction {
+  create
+  update
+  delete
+}
+
+// ----- Organization (multi-tenant hook; single row for MVP) -----
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  users    User[]
+  clients  Client[]
+  trades   Trade[]
+  invoices Invoice[]
+  audits   AuditLog[]
+}
+
+// ----- Auth -----
+
+model User {
+  id             String   @id @default(cuid())
+  email          String   @unique
+  hashedPassword String
+  name           String
+  role           Role     @default(broker)
+  organizationId String
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  trades       Trade[]      @relation("TradeBroker")
+  audits       AuditLog[]
+
+  @@index([organizationId])
+}
+
+// ----- Domain -----
+
+model Client {
+  id              String   @id @default(cuid())
+  organizationId  String
+  name            String
+  contactName     String?
+  contactEmail    String?
+  phone           String?
+  taxId           String?
+  defaultCurrency String   @default("USD")
+  defaultTaxRate  Decimal  @default(0) @db.Decimal(9, 6)
+  addressLine1    String?
+  addressLine2    String?
+  city            String?
+  region          String?
+  postalCode      String?
+  country         String?
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  trades       Trade[]
+  invoices     Invoice[]
+
+  @@index([organizationId])
+  @@index([name])
+}
+
+model Security {
+  id         String     @id @default(cuid())
+  ticker     String
+  isin       String?
+  cusip      String?
+  name       String
+  assetClass AssetClass
+  currency   String     @default("USD")
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  trades Trade[]
+
+  @@unique([ticker, assetClass])
+  @@index([isin])
+}
+
+model Trade {
+  id             String      @id @default(cuid())
+  organizationId String
+  tradeDate      DateTime
+  settlementDate DateTime?
+  side           TradeSide
+  quantity       Decimal     @db.Decimal(18, 4)
+  price          Decimal     @db.Decimal(18, 4)
+  grossAmount    Decimal     @db.Decimal(18, 4)
+  commission     Decimal     @default(0) @db.Decimal(18, 4)
+  fees           Decimal     @default(0) @db.Decimal(18, 4)
+  tax            Decimal     @default(0) @db.Decimal(18, 4)
+  netAmount      Decimal     @db.Decimal(18, 4)
+  currency       String      @default("USD")
+  status         TradeStatus @default(pending)
+  externalRef    String?
+  clientId       String
+  securityId     String
+  brokerId       String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id])
+  client       Client             @relation(fields: [clientId], references: [id])
+  security     Security           @relation(fields: [securityId], references: [id])
+  broker       User?              @relation("TradeBroker", fields: [brokerId], references: [id])
+  lineItems    InvoiceLineItem[]
+
+  @@index([organizationId])
+  @@index([clientId])
+  @@index([securityId])
+  @@index([tradeDate])
+  @@index([status])
+}
+
+model Invoice {
+  id             String        @id @default(cuid())
+  organizationId String
+  invoiceNumber  String        @unique
+  issueDate      DateTime
+  dueDate        DateTime
+  clientId       String
+  currency       String        @default("USD")
+  subtotal       Decimal       @default(0) @db.Decimal(18, 4)
+  tax            Decimal       @default(0) @db.Decimal(18, 4)
+  total          Decimal       @default(0) @db.Decimal(18, 4)
+  status         InvoiceStatus @default(draft)
+  notes          String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization Organization      @relation(fields: [organizationId], references: [id])
+  client       Client            @relation(fields: [clientId], references: [id])
+  lineItems    InvoiceLineItem[]
+  payments     Payment[]
+
+  @@index([organizationId])
+  @@index([clientId])
+  @@index([status])
+  @@index([issueDate])
+}
+
+model InvoiceLineItem {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  tradeId     String?
+  description String
+  quantity    Decimal @db.Decimal(18, 4)
+  unitAmount  Decimal @db.Decimal(18, 4)
+  taxRate     Decimal @default(0) @db.Decimal(9, 6)
+  tax         Decimal @default(0) @db.Decimal(18, 4)
+  total       Decimal @db.Decimal(18, 4)
+  sortOrder   Int     @default(0)
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  trade   Trade?  @relation(fields: [tradeId], references: [id])
+
+  @@index([invoiceId])
+  @@index([tradeId])
+}
+
+model Payment {
+  id            String        @id @default(cuid())
+  invoiceId     String
+  amount        Decimal       @db.Decimal(18, 4)
+  paymentDate   DateTime
+  method        PaymentMethod
+  reference     String?
+  createdAt     DateTime      @default(now())
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+}
+
+// ----- Invoice numbering -----
+
+model InvoiceNumberCounter {
+  year     Int    @id
+  sequence Int    @default(0)
+  prefix   String @default("INV")
+}
+
+// ----- Audit log -----
+
+model AuditLog {
+  id             String      @id @default(cuid())
+  organizationId String
+  userId         String?
+  entity         String
+  entityId       String
+  action         AuditAction
+  before         Json?
+  after          Json?
+  timestamp      DateTime    @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  user         User?        @relation(fields: [userId], references: [id])
+
+  @@index([organizationId])
+  @@index([entity, entityId])
+  @@index([timestamp])
+}
